@@ -4,12 +4,29 @@
 using namespace juce;
 
 //==============================================================================
+const StringArray& RadiatorProcessor::learnableIDs()
+{
+    static const StringArray ids = []
+    {
+        StringArray s { ID::bypass, ID::freq, ID::range, ID::blend, ID::shift2x, ID::track, ID::mix, ID::feedback,
+                        ID::fbTime, ID::stereo, ID::rate, ID::sync, ID::syncDiv, ID::amount, ID::wave, ID::envTrig,
+                        ID::envSens, ID::numSteps };
+        for (int i = 0; i < 8; ++i) s.add (ID::step (i));
+        s.addArray (StringArray { ID::inGain, ID::outGain, ID::oversample, ID::midiCarrier, ID::glide, ID::midiThru,
+                                  ID::pitchToMidi, ID::tune, ID::expr, ID::exFreq, ID::exBlend, ID::exTrack, ID::exMix,
+                                  ID::exRate, ID::exAmount, ID::exFeedback, ID::stereoMode, ID::loCut, ID::hiCut });
+        jassert (s.size() <= MidiControl::maxParams);
+        return s;
+    }();
+    return ids;
+}
+
+//==============================================================================
 RadiatorProcessor::RadiatorProcessor()
     : AudioProcessor (BusesProperties()
                         .withInput  ("Input",  AudioChannelSet::stereo(), true)
                         .withOutput ("Output", AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "RADIATOR", createParameterLayout()),
-      presets (apvts)
+      apvts (*this, nullptr, "RADIATOR", createParameterLayout())
 {
     auto raw = [this] (const String& id) { auto* p = apvts.getRawParameterValue (id); jassert (p != nullptr); return p; };
 
@@ -26,6 +43,7 @@ RadiatorProcessor::RadiatorProcessor()
     pExFreq = raw (ID::exFreq);       pExBlend = raw (ID::exBlend);     pExTrack = raw (ID::exTrack);
     pExMix = raw (ID::exMix);         pExRate = raw (ID::exRate);       pExAmount = raw (ID::exAmount);
     pExFeedback = raw (ID::exFeedback);
+    pStereoMode = raw (ID::stereoMode); pLoCut = raw (ID::loCut);       pHiCut = raw (ID::hiCut);
     for (int i = 0; i < 8; ++i) pSteps[(size_t) i] = raw (ID::step (i));
 
     rpFreq = apvts.getParameter (ID::freq);       rpBlend = apvts.getParameter (ID::blend);
@@ -33,15 +51,13 @@ RadiatorProcessor::RadiatorProcessor()
     rpRate = apvts.getParameter (ID::rate);       rpAmount = apvts.getParameter (ID::amount);
     rpFeedback = apvts.getParameter (ID::feedback);
 
-    for (auto* p : getParameters())
-        if (auto* rp = dynamic_cast<RangedAudioParameter*> (p))
-            paramList.add (rp);
-    jassert (paramList.size() <= maxParams);
+    const auto& ids = learnableIDs();
+    for (int i = 0; i < ids.size(); ++i)
+        learnParams[(size_t) i] = apvts.getParameter (ids[i]);
 
-    for (auto& c : paramCC) c.store (-1);
-    lastSentCC.fill (-1);
-    heldNotes.reserve (128);
-
+    presets = std::make_unique<PresetManager> (apvts);
+    midiOut.ensureSize (4096);
+    loadGlobalSettings();
     startTimerHz (30);
 }
 
@@ -76,17 +92,25 @@ void RadiatorProcessor::prepareToPlay (double sr, int samplesPerBlock)
     mod.prepare (sr);
     pitch.prepare (sr);
     envFollow.prepare (sr);
+    wetFilters.setCutoffs (pLoCut->load(), pHiCut->load());
+    wetFilters.prepare (sr);
     ctrl.resize (maxBlock);
 
     dryDelayLen = 1024;
-    for (auto& d : dryDelay) d.assign ((size_t) dryDelayLen, 0.0f);
+    for (auto* d : { &dryDelay[0], &dryDelay[1], &origDelay[0], &origDelay[1] }) d->assign ((size_t) dryDelayLen, 0.0f);
     dryDelayW = 0;
     dryBuffer.setSize (2, maxBlock);
+    origBuffer.setSize (2, maxBlock);
+    scratch.setSize (1, maxBlock);
+    monoAmount.assign ((size_t) maxBlock, 0.0f);
+    midiOut.ensureSize (4096);
 
     smFreq.reset (sr, 0.04);     smFreq.setCurrentAndTargetValue (jmax (0.01f, pFreq->load()));
     for (auto* s : { &smBlend, &smMix, &smFeedback, &smFbTime, &smInGain, &smOutGain, &smAmount, &smStereo, &smTrack })
         s->reset (sr, 0.03);
     smBypass.reset (sr, 0.015);
+    smMono.reset (sr, 0.03);
+    smOsGain.reset (sr, 0.006);
     smBlend.setCurrentAndTargetValue (pBlend->load());
     smMix.setCurrentAndTargetValue (pMix->load());
     smFeedback.setCurrentAndTargetValue (pFeedback->load());
@@ -97,8 +121,14 @@ void RadiatorProcessor::prepareToPlay (double sr, int samplesPerBlock)
     smStereo.setCurrentAndTargetValue (pStereo->load());
     smTrack.setCurrentAndTargetValue (pTrack->load());
     smBypass.setCurrentAndTargetValue (pBypass->load() > 0.5f ? 1.0f : 0.0f);
+    smMono.setCurrentAndTargetValue (pStereoMode->load() > 0.5f ? 0.0f : 1.0f);
+    smOsGain.setCurrentAndTargetValue (1.0f);
 
-    osIndex = -1;
+    hzSmoothK   = 1.0 - std::exp (-1.0 / (sr * 0.002));   // 2 ms glide of the final carrier frequency
+    gainSmoothK = 1.0 - std::exp (-1.0 / (sr * 0.005));   // 5 ms for the X-Mod voice gains
+    hzInit = false;
+
+    osIndex = -1; osPending = -1;
     updateOversampling ((int) pOversample->load());
 }
 
@@ -116,7 +146,7 @@ void RadiatorProcessor::updateOversampling (int idx)
     }
     latency = jlimit (0, dryDelayLen - 1, latency);
     setLatencySamples (latency);   // DAW plug-in delay compensation
-    for (auto& d : dryDelay) std::fill (d.begin(), d.end(), 0.0f);
+    for (auto* d : { &dryDelay[0], &dryDelay[1], &origDelay[0], &origDelay[1] }) std::fill (d->begin(), d->end(), 0.0f);
     engine.reset();
 }
 
@@ -130,115 +160,154 @@ float RadiatorProcessor::getWithExpression (std::atomic<float>* raw, RangedAudio
     return p->convertFrom0to1 (n);
 }
 
-int RadiatorProcessor::getParamIndex (const String& paramID) const
-{
-    for (int i = 0; i < paramList.size(); ++i)
-        if (paramList[i]->paramID == paramID) return i;
-    return -1;
-}
-
-void RadiatorProcessor::startMidiLearn (const String& paramID) { learnIndex.store (getParamIndex (paramID)); }
-
-void RadiatorProcessor::clearMidiMapping (const String& paramID)
-{
-    const int i = getParamIndex (paramID);
-    if (i >= 0) { paramCC[(size_t) i].store (-1); lastSentCC[(size_t) i] = -1; }
-}
-
-void RadiatorProcessor::clearAllMidiMappings()
-{
-    for (auto& c : paramCC) c.store (-1);
-    learnIndex.store (-1);
-}
-
-int RadiatorProcessor::getMidiCC (const String& paramID) const
-{
-    const int i = getParamIndex (paramID);
-    return i >= 0 ? paramCC[(size_t) i].load() : -1;
-}
-
-String RadiatorProcessor::getLearningParamID() const
-{
-    const int i = learnIndex.load();
-    return (i >= 0 && i < paramList.size()) ? paramList[i]->getName (32) : String();
-}
-
 //==============================================================================
-void RadiatorProcessor::handleMidiInput (const MidiBuffer& in, MidiBuffer& out)
+// MIDI
+//==============================================================================
+void RadiatorProcessor::setParamFromMidi (int index, float norm)
 {
+    auto* p = learnParams[(size_t) index];
+    if (p == nullptr) return;
+    if (auto* c = dynamic_cast<AudioParameterChoice*> (p))
+        norm = c->convertTo0to1 ((float) roundToInt (norm * (float) (c->choices.size() - 1)));
+    else if (auto* ip = dynamic_cast<AudioParameterInt*> (p))
+        norm = ip->convertTo0to1 ((float) roundToInt (ip->convertFrom0to1 (norm)));
+    else if (dynamic_cast<AudioParameterBool*> (p) != nullptr)
+        norm = norm >= 0.5f ? 1.0f : 0.0f;
+    if (std::abs (p->getValue() - norm) > 1.0e-6f)
+        p->setValueNotifyingHost (norm);
+    movedByMidi[(size_t) index] = true;
+}
+
+void RadiatorProcessor::handleMidi (const MidiBuffer& in)
+{
+    midiOut.clear();
+    movedByMidi.fill (false);
+    if (resetMidiFeedback.exchange (false))
+        midi.lastSent.fill (-1);
+
     const bool thru = pMidiThru->load() > 0.5f;
+    const int numLearn = learnableIDs().size();
+    const int tuneIndex = learnIndexOf (ID::tune);
 
     for (const auto meta : in)
     {
         const auto msg = meta.getMessage();
-
-        if (msg.isController())
-        {
-            const int cc = msg.getControllerNumber(), val = msg.getControllerValue();
-            lastCCnumber.store (cc); lastCCvalue.store (val);
-
-            const int li = learnIndex.exchange (-1);
-            if (li >= 0 && li < paramList.size())
-                paramCC[(size_t) li].store (cc);
-
-            for (int i = 0; i < paramList.size(); ++i)
-                if (paramCC[(size_t) i].load() == cc)
-                {
-                    paramList[i]->setValueNotifyingHost ((float) val / 127.0f);
-                    lastSentCC[(size_t) i] = val;   // no echo
-                }
-        }
-        else if (msg.isNoteOn())
-        {
-            const int n = msg.getNoteNumber();
-            heldNotes.erase (std::remove (heldNotes.begin(), heldNotes.end(), n), heldNotes.end());
-            if (heldNotes.size() < 127) heldNotes.push_back (n);
-            midiTargetNote = n;
-            if (! midiNoteEverReceived) midiCurrentNote = n;
-            midiNoteEverReceived = true;
-            lastMidiNote.store (n);
-        }
-        else if (msg.isNoteOff())
-        {
-            const int n = msg.getNoteNumber();
-            heldNotes.erase (std::remove (heldNotes.begin(), heldNotes.end(), n), heldNotes.end());
-            if (! heldNotes.empty()) midiTargetNote = heldNotes.back();   // last-note priority, carrier holds pitch
-        }
-        else if (msg.isPitchWheel())
-        {
-            pitchBendSemis = (msg.getPitchWheelValue() - 8192) / 8192.0 * 2.0;
-        }
-        else if (msg.isProgramChange())
-        {
-            pendingProgram.store (msg.getProgramChangeNumber());
-        }
-        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
-        {
-            heldNotes.clear();
-        }
-
+        midi.inCount.fetch_add (1, std::memory_order_relaxed);
         if (thru)
-            out.addEvent (msg, meta.samplePosition);
+            midiOut.addEvent (msg, meta.samplePosition);
+
+        const int ch = msg.getChannel();
+        const bool isCC = msg.isController();
+        const bool isNoteOn = msg.isNoteOn();
+
+        // ---- MIDI learn: the next CC / note is assigned to the waiting control
+        const int learn = midi.learnIndex.load();
+        if (learn >= 0 && (isCC || isNoteOn))
+        {
+            midi.assign (learn, MidiControl::pack (isCC ? MidiControl::CC : MidiControl::Note, ch,
+                                                   isCC ? msg.getControllerNumber() : msg.getNoteNumber()));
+            midi.learnIndex = -1;
+            midi.lastSent[(size_t) learn] = -1;
+            continue;
+        }
+
+        bool consumedNote = false;
+        if (isCC || msg.isNoteOnOrOff())
+        {
+            const int key = MidiControl::pack (isCC ? MidiControl::CC : MidiControl::Note, ch,
+                                               isCC ? msg.getControllerNumber() : msg.getNoteNumber());
+            for (int i = 0; i < numLearn; ++i)
+            {
+                if (midi.map[(size_t) i].load() != key) continue;
+                consumedNote = ! isCC;
+                if (isCC)
+                    setParamFromMidi (i, (float) msg.getControllerValue() / 127.0f);
+                else if (i == tuneIndex)
+                    setParamFromMidi (i, isNoteOn ? 1.0f : 0.0f);                       // TUNE is momentary
+                else if (isNoteOn)
+                    if (auto* p = learnParams[(size_t) i])
+                    {
+                        if (dynamic_cast<AudioParameterBool*> (p) != nullptr)
+                            setParamFromMidi (i, p->getValue() > 0.5f ? 0.0f : 1.0f);   // a note toggles a switch
+                        else
+                            setParamFromMidi (i, (float) msg.getVelocity() / 127.0f);
+                    }
+            }
+        }
+
+        // ---- MIDI carrier (notes that are not MIDI-learned to a control)
+        if (! consumedNote)
+        {
+            if (isNoteOn)
+            {
+                const int nn = msg.getNoteNumber();
+                int w = 0;
+                for (int k = 0; k < numHeld; ++k) if (heldNotes[(size_t) k] != nn) heldNotes[(size_t) w++] = heldNotes[(size_t) k];
+                numHeld = w;
+                if (numHeld < 128) heldNotes[(size_t) numHeld++] = nn;
+                midiTargetNote = nn;
+                if (! midiNoteEverReceived) midiCurrentNote = nn;
+                midiNoteEverReceived = true;
+            }
+            else if (msg.isNoteOnOrOff())   // note-off (or note-on with velocity 0); checks the status byte only
+            {
+                const int nn = msg.getNoteNumber();
+                int w = 0;
+                for (int k = 0; k < numHeld; ++k) if (heldNotes[(size_t) k] != nn) heldNotes[(size_t) w++] = heldNotes[(size_t) k];
+                numHeld = w;
+                if (numHeld > 0) midiTargetNote = heldNotes[(size_t) numHeld - 1];   // last-note priority; the carrier holds its pitch
+            }
+        }
+
+        if (msg.isPitchWheel())
+            pitchBendSemis = (msg.getPitchWheelValue() - 8192) / 8192.0 * 2.0;
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+            numHeld = 0;
+        else if (msg.isProgramChange() && midi.receiveProgram.load())
+        {
+            const int pc = midi.programChannel.load();
+            if (pc == 0 || pc == ch)
+                pendingProgram = msg.getProgramChangeNumber();   // loaded on the message thread
+        }
     }
 }
 
-void RadiatorProcessor::sendMidiFeedback (MidiBuffer& out)
+void RadiatorProcessor::finishMidiOut()
 {
-    for (int i = 0; i < paramList.size(); ++i)
-    {
-        const int cc = paramCC[(size_t) i].load();
-        if (cc < 0) continue;
-        const int v = roundToInt (paramList[i]->getValue() * 127.0f);
-        if (v != lastSentCC[(size_t) i])
+    const int numLearn = learnableIDs().size();
+
+    // CC feedback for learned controls (controller LEDs / motor faders follow)
+    if (midi.sendFeedback.load())
+        for (int i = 0; i < numLearn; ++i)
         {
-            out.addEvent (MidiMessage::controllerEvent (1, cc, v), 0);
-            lastSentCC[(size_t) i] = v;
+            const int m = midi.map[(size_t) i].load();
+            auto* p = learnParams[(size_t) i];
+            if (m < 0 || p == nullptr || MidiControl::typeOf (m) != MidiControl::CC) continue;
+            const int v = roundToInt (p->getValue() * 127.0f);
+            auto& last = midi.lastSent[(size_t) i];
+            if (v != last)
+            {
+                if (! movedByMidi[(size_t) i] && last >= 0)
+                    midiOut.addEvent (MidiMessage::controllerEvent (MidiControl::channelOf (m), MidiControl::numberOf (m), v), 0);
+                last = v;
+            }
         }
+
+    // Program Change out when a preset was loaded
+    const int prog = presets->programChangedTo.exchange (-1);
+    if (midi.sendProgram.load() && prog >= 0 && prog < 128 && prog != lastProgramSent)
+    {
+        const int pc = midi.programChannel.load();
+        midiOut.addEvent (MidiMessage::programChange (pc == 0 ? 1 : pc, prog), 0);
     }
+    if (prog >= 0) lastProgramSent = prog;
+
+    if (! midiOut.isEmpty())
+        midi.outCount.fetch_add (1, std::memory_order_relaxed);
 }
 
 //==============================================================================
-void RadiatorProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
+void RadiatorProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midiMessages)
 {
     ScopedNoDenormals noDenormals;
 
@@ -247,21 +316,32 @@ void RadiatorProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& mi
     const int numSamples = buffer.getNumSamples();
 
     if (numIn == 1 && numOut >= 2)
-        buffer.copyFrom (1, 0, buffer, 0, 0, numSamples);
-    for (int ch = jmax (numIn, numIn == 1 ? 2 : numIn); ch < numOut; ++ch)
+        buffer.copyFrom (1, 0, buffer, 0, 0, numSamples);   // mono track feeding a stereo output
+    for (int ch = jmax (2, numIn); ch < numOut; ++ch)
         buffer.clear (ch, 0, numSamples);
 
-    MidiBuffer midiOut;
-    handleMidiInput (midi, midiOut);
-    updateOversampling ((int) pOversample->load());
+    handleMidi (midiMessages);
+
+    // oversampling change: fade the output out, switch, fade back in (no click)
+    const int osWanted = jlimit (0, 2, (int) pOversample->load());
+    if (osWanted != osIndex)
+    {
+        osPending = osWanted;
+        smOsGain.setTargetValue (0.0f);
+    }
+    else if (osPending >= 0)   // switched back before the fade finished
+    {
+        osPending = -1;
+        smOsGain.setTargetValue (1.0f);
+    }
 
     // ---- DAW transport / tempo
-    double bpm = 120.0, ppq = 0.0;
+    double bpm = (double) hostBpm.load(), ppq = 0.0;
     bool playing = false, ppqValid = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
-            if (auto b = pos->getBpm()) bpm = *b;
+            if (auto b = pos->getBpm()) bpm = jlimit (10.0, 999.0, *b);
             if (auto p = pos->getPpqPosition()) { ppq = *p; ppqValid = true; }
             playing = pos->getIsPlaying();
         }
@@ -275,15 +355,22 @@ void RadiatorProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& mi
         const int n = jmin (maxBlock, numSamples - start);
         float* sub[2] = { chans[0] + start, chans[1] + start };
         const double ppqStart = ppq + (start / sampleRate) * (bpm / 60.0);
-        processChunk (sub, nCh, n, ppqStart, bpm, playing && ppqValid, midiOut, start);
+        processChunk (sub, nCh, n, ppqStart, bpm, playing && ppqValid, start);
+
+        if (osPending >= 0 && ! smOsGain.isSmoothing() && smOsGain.getCurrentValue() <= 0.0f)
+        {
+            updateOversampling (osPending);
+            osPending = -1;
+            smOsGain.setTargetValue (1.0f);
+        }
     }
 
-    sendMidiFeedback (midiOut);
-    midi.swapWith (midiOut);
+    finishMidiOut();
+    midiMessages.swapWith (midiOut);
 }
 
 void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, double ppqStart, double bpm,
-                                      bool transportLocked, MidiBuffer& midiOut, int offset)
+                                      bool transportLocked, int offset)
 {
     // ------------------------------------------------------------ block-rate controls
     const float expr = pExpr->load() * 0.01f;
@@ -298,6 +385,8 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
     smInGain.setTargetValue (Decibels::decibelsToGain (pInGain->load()));
     smOutGain.setTargetValue (Decibels::decibelsToGain (pOutGain->load()));
     smBypass.setTargetValue (pBypass->load() > 0.5f ? 1.0f : 0.0f);
+    smMono.setTargetValue (pStereoMode->load() > 0.5f ? 0.0f : 1.0f);
+    wetFilters.setCutoffs (pLoCut->load(), pHiCut->load());
 
     const int range   = (int) pRange->load();
     const int wave    = (int) pWave->load();
@@ -315,6 +404,8 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
     std::array<float, 8> steps {};
     for (size_t i = 0; i < 8; ++i) steps[i] = pSteps[i]->load() * 0.01f;
 
+    // SYNC: rate follows the host tempo (also while the transport is stopped);
+    // while the transport runs the phase is locked to the bar position
     const double rateHz = sync ? (bpm / 60.0) / beatsPerCycle
                                : (double) getWithExpression (pRate, rpRate, pExRate, expr);
     const double glideMs = pGlide->load();
@@ -325,7 +416,8 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
     const bool needPitch = std::abs (pTrack->load()) > 0.05f || std::abs (pExTrack->load()) > 0.05f || tuneHeld || pitchOut;
     pitch.setEnabled (needPitch);
 
-    float* dry[2] = { dryBuffer.getWritePointer (0), dryBuffer.getWritePointer (1) };
+    float* dry[2]  = { dryBuffer.getWritePointer (0), dryBuffer.getWritePointer (1) };
+    float* orig[2] = { origBuffer.getWritePointer (0), origBuffer.getWritePointer (1) };
     float inPeak = 0.0f;
     double lastHz = 0.0;
 
@@ -334,10 +426,17 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
     {
         const float xl = chans[0][i];
         const float xr = numCh > 1 ? chans[1][i] : xl;
-        dry[0][i] = xl; dry[1][i] = xr;
+        orig[0][i] = xl; orig[1][i] = xr;
+
+        // MONO: both channels carry (L + R) / 2 (cross-faded); STEREO: untouched
+        const float m = smMono.getNextValue();
+        monoAmount[(size_t) i] = m;
+        const float mid = 0.5f * (xl + xr);
+        const float dl = xl + m * (mid - xl), dr = xr + m * (mid - xr);
+        dry[0][i] = dl; dry[1][i] = dr;
 
         const float g = smInGain.getNextValue();
-        const float il = xl * g, ir = xr * g;
+        const float il = dl * g, ir = dr * g;
         chans[0][i] = il;
         if (numCh > 1) chans[1][i] = ir;
 
@@ -373,7 +472,7 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
 
         // ---- carrier base frequency
         double knob = smFreq.getNextValue();
-        if (range == 2) knob = rad::midiToHz (std::round (rad::hzToMidi (knob)));   // quantized to semitones
+        if (range == 2) knob = rad::midiToHz (std::round (rad::hzToMidi (knob)));   // QUANT: semitones
         else if (range == 0) knob *= 0.01;                                           // LOW: sub-audio / tremolo
 
         double base = knob;
@@ -397,7 +496,7 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
         const auto mo = mod.tick (wave, rateHz, envTrig, envNorm, steps, numSteps, locked);
         const double amt = smAmount.getNextValue() * 0.01;
 
-        double hzA, hzB = 0.0, gA = 1.0, gB = 0.0;
+        double hzA, hzB, gA = 1.0, gB = 0.0;
         if (mo.xmod)
         {
             const double dir = (wave == rad::ModEngine::XModUp) ? 1.0 : -1.0;
@@ -408,14 +507,22 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
             gA = std::sin (rad::kPi * rA);
             gB = std::sin (rad::kPi * rB);                       // equal-power crossfade -> endless
         }
-        else if (mo.unipolarEnv)
-            hzA = base * std::pow (2.0, amt * mo.m * 3.0);
         else
-            hzA = base * std::pow (2.0, amt * mo.m * 2.0);
+        {
+            hzA = base * std::pow (2.0, amt * mo.m * (mo.unipolarEnv ? 3.0 : 2.0));
+            hzB = hzA;
+        }
 
-        hzA = jlimit (0.0, 20000.0, hzA);
-        hzB = jlimit (0.0, 20000.0, hzB);
-        lastHz = hzA;
+        // final carrier glides 2 ms in the log domain, voice gains 5 ms: a jump of RANGE,
+        // WAVE, a MIDI note or a preset can never step the carrier abruptly
+        const double lA = std::log (jlimit (0.001, 20000.0, hzA)), lB = std::log (jlimit (0.001, 20000.0, hzB));
+        if (! hzInit) { lnHzA = lA; lnHzB = lB; gAs = gA; gBs = gB; hzInit = true; }
+        lnHzA += hzSmoothK * (lA - lnHzA);
+        lnHzB += hzSmoothK * (lB - lnHzB);
+        gAs += gainSmoothK * (gA - gAs);
+        gBs += gainSmoothK * (gB - gBs);
+        const double fA = std::exp (lnHzA), fB = std::exp (lnHzB);
+        lastHz = fA;
 
         // ---- sideband balance (RING MOD <-> FREQ SHIFT), equal-power normalised
         const double b = smBlend.getNextValue() * 0.01;
@@ -423,12 +530,12 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
         const double norm = 1.0 / std::sqrt (gU * gU + gL * gL);
         gU *= norm; gL *= norm;
 
-        ctrl.hzA[(size_t) i] = (float) hzA;  ctrl.hzB[(size_t) i] = (float) hzB;
-        ctrl.gA[(size_t) i]  = (float) gA;   ctrl.gB[(size_t) i]  = (float) gB;
+        ctrl.hzA[(size_t) i] = (float) fA;   ctrl.hzB[(size_t) i] = (float) fB;
+        ctrl.gA[(size_t) i]  = (float) gAs;  ctrl.gB[(size_t) i]  = (float) gBs;
         ctrl.gUp[(size_t) i] = (float) gU;   ctrl.gLo[(size_t) i] = (float) gL;
         ctrl.fb[(size_t) i]  = smFeedback.getNextValue() * 0.01f;
         ctrl.fbDelayMs[(size_t) i] = smFbTime.getNextValue();
-        ctrl.stereoPhase[(size_t) i] = smStereo.getNextValue() / 360.0f;
+        ctrl.stereoPhase[(size_t) i] = smStereo.getNextValue() / 360.0f * (1.0f - m);   // centred carrier in MONO
     }
 
     // ------------------------------------------------------------ wet path (optionally oversampled)
@@ -446,6 +553,9 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
         os.processSamplesDown (block);
     }
 
+    // LO CUT / HI CUT on the wet signal only (the dry guitar stays untouched)
+    wetFilters.process (chans[0], numCh > 1 ? chans[1] : scratch.getWritePointer (0), n);
+
     // ------------------------------------------------------------ mix, output, bypass (latency-aligned dry)
     float outPeak = 0.0f;
     for (int i = 0; i < n; ++i)
@@ -455,24 +565,32 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
         const float wG = std::sin (mixv * MathConstants<float>::halfPi);
         const float og = smOutGain.getNextValue();
         const float byp = smBypass.getNextValue();
+        const float osg = smOsGain.getNextValue();
+        const float m = monoAmount[(size_t) i];
 
         int r = dryDelayW - latency;
         if (r < 0) r += dryDelayLen;
 
+        float wet[2] = { chans[0][i], numCh > 1 ? chans[1][i] : chans[0][i] };
+        const float wMid = 0.5f * (wet[0] + wet[1]);
+        wet[0] += m * (wMid - wet[0]);
+        wet[1] += m * (wMid - wet[1]);
+
         for (int ch = 0; ch < numCh; ++ch)
         {
-            auto& dl = dryDelay[ch];
-            dl[(size_t) dryDelayW] = dry[ch][i];
-            const float d = dl[(size_t) r];
-            const float y = (d * dG + chans[ch][i] * wG) * og;
-            const float o = y * (1.0f - byp) + d * byp;
-            chans[ch][i] = o;
-            outPeak = jmax (outPeak, std::abs (o));
+            dryDelay[ch][(size_t) dryDelayW] = dry[ch][i];
+            origDelay[ch][(size_t) dryDelayW] = orig[ch][i];
+            const float d = dryDelay[ch][(size_t) r];
+            const float o = origDelay[ch][(size_t) r];
+            const float y = (d * dG + wet[ch] * wG) * og;
+            const float out = (y * (1.0f - byp) + o * byp) * osg;   // bypassed -> original input at unity
+            chans[ch][i] = out;
+            outPeak = jmax (outPeak, std::abs (out));
         }
         dryDelayW = (dryDelayW + 1) % dryDelayLen;
     }
 
-    // ------------------------------------------------------------ GUI info
+    // ------------------------------------------------------------ GUI read-outs
     detectedHz.store ((float) pitch.getFrequency());
     carrierHz.store ((float) lastHz);
     currentStep.store (mod.getStepIndex());
@@ -484,8 +602,11 @@ void RadiatorProcessor::processChunk (float* const* chans, int numCh, int n, dou
 void RadiatorProcessor::timerCallback()
 {
     const int prog = pendingProgram.exchange (-1);
-    if (prog >= 0 && prog < presets.getNumTotal())
-        presets.loadPreset (prog);
+    if (prog >= 0 && prog < presets->numTotal())
+    {
+        presets->load (prog);
+        lastProgramSent = prog;   // don't echo a Program Change we just received
+    }
 
     // push-to-tune: set FREQ so that the carrier lands on the played note
     const float det = pendingTuneHz.exchange (0.0f);
@@ -501,6 +622,9 @@ void RadiatorProcessor::timerCallback()
             p->endChangeGesture();
         }
     }
+
+    if (midi.mapChanged.exchange (false))
+        saveGlobalSettings();
 }
 
 void RadiatorProcessor::tapTempo()
@@ -519,73 +643,102 @@ void RadiatorProcessor::tapTempo()
 }
 
 //==============================================================================
-int RadiatorProcessor::getNumPrograms() { return presets.getNumFactory(); }
-
-int RadiatorProcessor::getCurrentProgram()
+// global settings (zoom, MIDI map and MIDI options shared by new instances)
+//==============================================================================
+File RadiatorProcessor::globalSettingsFile()
 {
-    const int i = presets.getCurrentIndex();
-    return (i >= 0 && i < presets.getNumFactory()) ? i : 0;
+    auto dir = File::getSpecialLocation (File::userApplicationDataDirectory)
+                   .getChildFile ("fiftyONE3").getChildFile ("RADIATOR");
+    dir.createDirectory();
+    return dir.getChildFile ("settings.xml");
 }
 
-void RadiatorProcessor::setCurrentProgram (int index)
+void RadiatorProcessor::loadGlobalSettings()
 {
-    if (index >= 0 && index < presets.getNumFactory())
-        presets.loadPreset (index);
+    if (auto xml = parseXML (globalSettingsFile()))
+    {
+        zoom = (float) jlimit (0.5, 1.5, xml->getDoubleAttribute ("zoom", 1.0));
+        midi.readFrom (xml.get(), learnableIDs());
+    }
 }
 
-const String RadiatorProcessor::getProgramName (int index)
+void RadiatorProcessor::saveGlobalSettings()
 {
-    const auto& f = PresetManager::getFactoryPresets();
-    return (index >= 0 && index < (int) f.size()) ? f[(size_t) index].name : String();
+    XmlElement xml ("RADIATOR_SETTINGS");
+    xml.setAttribute ("zoom", (double) zoom.load());
+    midi.writeTo (xml, learnableIDs());
+    xml.writeTo (globalSettingsFile());
+}
+
+void RadiatorProcessor::setZoom (float z)
+{
+    zoom = jlimit (0.5f, 1.5f, z);
+    saveGlobalSettings();
+}
+
+//==============================================================================
+int RadiatorProcessor::getNumPrograms()                { return PresetManager::numFactory(); }
+int RadiatorProcessor::getCurrentProgram()             { return jlimit (0, PresetManager::numFactory() - 1, presets->getCurrent()); }
+const String RadiatorProcessor::getProgramName (int i) { return PresetManager::factoryName (i); }
+
+void RadiatorProcessor::setCurrentProgram (int i)
+{
+    if (! isPositiveAndBelow (i, PresetManager::numFactory())) return;
+    if (MessageManager::getInstanceWithoutCreating() != nullptr
+        && MessageManager::getInstance()->isThisTheMessageThread())
+        presets->load (i);
+    else
+        pendingProgram = i;
 }
 
 //==============================================================================
 void RadiatorProcessor::getStateInformation (MemoryBlock& destData)
 {
     auto state = apvts.copyState();
-    std::unique_ptr<XmlElement> xml (state.createXml());
+    state.setProperty ("presetIndex", presets->getCurrent(), nullptr);
+    state.setProperty ("presetName", presets->getCurrentName(), nullptr);
+    state.setProperty ("presetDirty", presets->isDirty(), nullptr);
+    state.setProperty ("zoom", (double) zoom.load(), nullptr);
 
-    auto* map = xml->createNewChildElement ("MIDIMAP");
-    for (int i = 0; i < paramList.size(); ++i)
+    if (auto xml = state.createXml())
     {
-        const int cc = paramCC[(size_t) i].load();
-        if (cc >= 0)
-        {
-            auto* e = map->createNewChildElement ("MAP");
-            e->setAttribute ("param", paramList[i]->paramID);
-            e->setAttribute ("cc", cc);
-        }
+        midi.writeTo (*xml, learnableIDs());
+        copyXmlToBinary (*xml, destData);
     }
-    auto* ui = xml->createNewChildElement ("UI");
-    ui->setAttribute ("scale", (double) uiScale.load());
-    ui->setAttribute ("preset", presets.getCurrentName());
-    ui->setAttribute ("presetIndex", presets.getCurrentIndex());
-
-    copyXmlToBinary (*xml, destData);
 }
 
 void RadiatorProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    std::unique_ptr<XmlElement> xml (getXmlFromBinary (data, sizeInBytes));
+    auto xml = getXmlFromBinary (data, sizeInBytes);
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
 
-    if (auto* map = xml->getChildByName ("MIDIMAP"))
-    {
-        for (auto& c : paramCC) c.store (-1);
-        for (auto* e : map->getChildWithTagNameIterator ("MAP"))
+    midi.readFrom (xml.get(), learnableIDs());
+    for (auto* tag : { "MIDI", "MIDIMAP", "UI" })          // MIDIMAP / UI: v1 projects
+        if (auto* e = xml->getChildByName (tag))
         {
-            const int idx = getParamIndex (e->getStringAttribute ("param"));
-            if (idx >= 0) paramCC[(size_t) idx].store (jlimit (0, 127, e->getIntAttribute ("cc")));
+            if (String (tag) == "UI")
+                zoom = (float) jlimit (0.5, 1.5, e->getDoubleAttribute ("scale", 1.0));
+            xml->removeChildElement (e, true);
         }
-        xml->removeChildElement (map, true);
-    }
-    if (auto* ui = xml->getChildByName ("UI"))
-    {
-        uiScale.store ((float) jlimit (0.5, 1.5, ui->getDoubleAttribute ("scale", 1.0)));
-        presets.setCurrentNameFromState (ui->getStringAttribute ("preset", "Init"), ui->getIntAttribute ("presetIndex", -1));
-        xml->removeChildElement (ui, true);
-    }
-    apvts.replaceState (ValueTree::fromXml (*xml));
+
+    auto tree = ValueTree::fromXml (*xml);
+    apvts.replaceState (tree);
+
+    // replaceState can skip values that "look" unchanged; push every value so the state is exact
+    for (auto* prm : getParameters())
+        if (auto* rp = dynamic_cast<RangedAudioParameter*> (prm))
+            if (auto* v = apvts.getRawParameterValue (rp->paramID))
+            {
+                const float norm = rp->convertTo0to1 (v->load());
+                if (std::abs (rp->getValue() - norm) > 1.0e-7f)
+                    rp->setValueNotifyingHost (norm);
+            }
+
+    if (tree.hasProperty ("zoom"))
+        zoom = (float) jlimit (0.5, 1.5, (double) tree.getProperty ("zoom"));
+    presets->restore (tree.getProperty ("presetIndex", 0), tree.getProperty ("presetName", String()),
+                      tree.getProperty ("presetDirty", false));
+    resetMidiFeedback = true;   // the audio thread owns lastSent
 }
 
 //==============================================================================

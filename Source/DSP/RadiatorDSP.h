@@ -112,7 +112,15 @@ public:
         phaseA = phaseB = 0.0;
     }
 
-    void setShift2x (int mode) noexcept { shift2x = mode; } // 0 = lower 2x, 1 = off, 2 = upper 2x
+    /** 0 = lower 2x, 1 = off, 2 = upper 2x. A change cross-fades old and new
+        sideband ratios over ~20 ms, so the jump in carrier phase never clicks. */
+    void setShift2x (int mode) noexcept
+    {
+        if (mode == shift2x) return;
+        prevShift2x = shift2x;
+        shift2x = mode;
+        xfade = 0.0;
+    }
     void setPhases (double a, double b) noexcept { phaseA = a; phaseB = b; }
     double getPhaseA() const noexcept { return phaseA; }
 
@@ -124,6 +132,10 @@ public:
         const double mU = (shift2x == 2 ? 2.0 : 1.0);
         const double mL = (shift2x == 0 ? 2.0 : 1.0);
         const bool sameRatio = (shift2x == 1);
+        const double mUo = (prevShift2x == 2 ? 2.0 : 1.0);
+        const double mLo = (prevShift2x == 0 ? 2.0 : 1.0);
+        const bool sameRatioO = (prevShift2x == 1);
+        const double xfadeInc = 1.0 / (0.02 * fs);
         const double dcCoef  = 1.0 - (kTwoPi * 6.0 / fs);   // wet DC blocker ~6 Hz
         const double fbDcCoef = 1.0 - (kTwoPi * 20.0 / fs); // feedback DC blocker ~20 Hz
         numCh = std::min (numCh, (int) chans.size());
@@ -149,7 +161,8 @@ public:
                     // ---- read feedback (fractional delay, linear interp)
                     double rp = (double) c.w - dSamps;
                     while (rp < 0.0) rp += len;
-                    const int r0 = (int) rp;
+                    int r0 = (int) rp;
+                    if (r0 >= len) { r0 -= len; rp -= len; }   // rp can round up to exactly len
                     const int r1 = (r0 + 1) % len;
                     const double fr = rp - r0;
                     const double fbSig = c.fbBuf[(size_t) r0] + fr * (c.fbBuf[(size_t) r1] - c.fbBuf[(size_t) r0]);
@@ -165,6 +178,13 @@ public:
                         wet += gA * voice (re, im, phaseA + chOff, mU, mL, sameRatio, gU, gL);
                     if (gB > 1.0e-6)
                         wet += gB * voice (re, im, phaseB + chOff, mU, mL, sameRatio, gU, gL);
+                    if (xfade < 1.0)
+                    {
+                        double old = 0.0;
+                        if (gA > 1.0e-6) old += gA * voice (re, im, phaseA + chOff, mUo, mLo, sameRatioO, gU, gL);
+                        if (gB > 1.0e-6) old += gB * voice (re, im, phaseB + chOff, mUo, mLo, sameRatioO, gU, gL);
+                        wet = old + xfade * (wet - old);
+                    }
 
                     // ---- DC block wet
                     const double y = wet - c.dcX + dcCoef * c.dcY;
@@ -179,6 +199,7 @@ public:
                     data[ch][n] = (float) y;
                 }
 
+                if (xfade < 1.0) xfade = std::min (1.0, xfade + xfadeInc);
                 phaseA += incA; phaseA -= std::floor (phaseA);
                 phaseB += incB; phaseB -= std::floor (phaseB);
             }
@@ -214,7 +235,8 @@ private:
     std::vector<Chan> chans;
     double fsBase = 48000.0;
     double phaseA = 0.0, phaseB = 0.0;
-    int shift2x = 1;
+    int shift2x = 1, prevShift2x = 1;
+    double xfade = 1.0;
 };
 
 //==============================================================================

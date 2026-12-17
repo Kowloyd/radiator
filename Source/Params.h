@@ -38,6 +38,9 @@ namespace ID
     RAD_PID (exRate,      "exRate")
     RAD_PID (exAmount,    "exAmount")
     RAD_PID (exFeedback,  "exFeedback")
+    RAD_PID (stereoMode,  "stereoMode")
+    RAD_PID (loCut,       "loCut")
+    RAD_PID (hiCut,       "hiCut")
     #undef RAD_PID
 
     inline juce::String step (int i) { return "step" + juce::String (i + 1); }
@@ -47,7 +50,7 @@ namespace Choices
 {
     inline const juce::StringArray range   { "LOW", "HIGH", "QUANT" };
     inline const juce::StringArray shift2x { "LOWER", "OFF", "UPPER" };
-    inline const juce::StringArray wave    { "TRI", "SQR", "RND", "SMART", "STEP", "X-MOD+", "X-MOD-", "ENV" };
+    inline const juce::StringArray wave    { "TRIANGLE", "SQUARE", "RANDOM", "SMART RND", "STEP", "X-MOD +", "X-MOD -", "ENVELOPE" };
     inline const juce::StringArray syncDiv { "4/1", "2/1", "1/1", "1/2", "1/2.", "1/2T", "1/4", "1/4.", "1/4T",
                                              "1/8", "1/8.", "1/8T", "1/16", "1/16.", "1/16T", "1/32" };
     inline const double syncBeats[]        { 16.0, 8.0, 4.0, 2.0, 3.0, 4.0 / 3.0, 1.0, 1.5, 2.0 / 3.0,
@@ -58,7 +61,7 @@ namespace Choices
 inline juce::String formatHz (float hz)
 {
     if (hz >= 1000.0f) return juce::String (hz / 1000.0f, 2) + " kHz";
-    if (hz >= 100.0f)  return juce::String (hz, 0) + " Hz";
+    if (hz >= 100.0f)  return juce::String (juce::roundToInt (hz)) + " Hz";   // String (x, 0) would mean "all decimals"
     if (hz >= 10.0f)   return juce::String (hz, 1) + " Hz";
     return juce::String (hz, 2) + " Hz";
 }
@@ -142,5 +145,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     for (auto* idp : { &ID::exFreq, &ID::exBlend, &ID::exTrack, &ID::exMix, &ID::exRate, &ID::exAmount, &ID::exFeedback })
         layout.add (std::make_unique<APF> (pid (*idp), "Exp > " + idp->substring (2), NormalisableRange<float> (-100.0f, 100.0f, 0.1f),
                                            0.0f, Attr().withStringFromValueFunction (pctB)));
+
+    // ---------------- v2: routing and wet filters
+    layout.add (std::make_unique<APB> (ParameterID { ID::stereoMode, 2 }, "Mono / Stereo", true,
+                                       AudioParameterBoolAttributes().withStringFromValueFunction ([] (bool v, int) { return v ? String ("STEREO") : String ("MONO"); })));
+    NormalisableRange<float> loR (20.0f, 1000.0f);
+    loR.setSkewForCentre (150.0f);
+    NormalisableRange<float> hiR (1000.0f, 20000.0f);
+    hiR.setSkewForCentre (5000.0f);
+    layout.add (std::make_unique<APF> (ParameterID { ID::loCut, 2 }, "Lo Cut", loR, 20.0f,
+                                       Attr().withStringFromValueFunction ([] (float v, int) { return v <= 20.5f ? String ("OFF") : String (roundToInt (v)) + " Hz"; })));
+    layout.add (std::make_unique<APF> (ParameterID { ID::hiCut, 2 }, "Hi Cut", hiR, 20000.0f,
+                                       Attr().withStringFromValueFunction ([] (float v, int)
+                                       { return v >= 19950.0f ? String ("OFF") : (v < 10000.0f ? String (v / 1000.0f, 1) : String (roundToInt (v / 1000.0f))) + " kHz"; })));
     return layout;
 }

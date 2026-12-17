@@ -1,0 +1,158 @@
+# RADIATOR v2 — Izvještaj o validaciji (Faze 1–8)
+
+Sva mjerenja su urađena automatskim testovima nad stvarnim procesorom i editorom (JUCE 8.0.4, Linux build), uz valgrind (memcheck). Testovi nisu dio isporuke, a ovdje su njihovi rezultati.
+
+## 1. Status buildova
+
+| Platforma / format | Kompajlirano | Testirano | Napomena |
+|---|---|---|---|
+| Linux VST3 (x86_64) | **DA** | **DA**, automatski testovi nad procesorom i editorom | nije učitan u DAW‑u na ovoj mašini |
+| Linux Standalone | **DA** | ne (nema audio uređaja ni ekrana) | |
+| Windows VST3 x64 / Standalone | ne | ne | nema Windows build okruženja; kod i CMake su spremni (MSVC `/utf-8`, statički runtime) |
+| macOS AU / VST3 / Standalone, universal (arm64 + x86_64) | ne | ne | nema macOS okruženja; `CMAKE_OSX_ARCHITECTURES` je sada ispravno postavljen prije `project()`. **AU u Logic Pro nije provjeren**: pokreni `auval -v aumf Rdt1 Rdtr` |
+
+Kompatibilnost sa DAW‑ovima (skeniranje, automatizacija u konkretnom hostu, Logic) **nije provjerena u pravom DAW‑u**. Provjereno je ono što se može bez hosta: API procesora, stanje, MIDI, transport preko simuliranog play‑heada, promjene sample rate‑a i buffera.
+
+## 2. DSP i kvalitet zvuka
+
+| Provjera | Rezultat |
+|---|---|
+| Parametri / dupli ID | 45 / 0 |
+| Vraćanje stanja (50 nasumičnih stanja × 45) | 2250/2250 tačno; MIDI mape, preset i zoom se vraćaju |
+| Sample rate 44.1–192 kHz × buffer 16–4096 (i promjenljivi bufferi) | 30/30 bez NaN/Inf; najviše 9.5 % jednog jezgra (192 kHz, 2x OS) |
+| Alokacije memorije u audio thread‑u (sa MIDI ulazom/izlazom) | **0** (mjereno presretanjem `malloc`/`new`) |
+| Denormali (20 s tišine poslije signala) | 1.5 % CPU, bez skoka |
+| MONO | L i R identični (razlika 1e‑15) |
+| STEREO | potpuno nezavisni kanali (R ulaz → L izlaz = 0) |
+| LO CUT 1 kHz / HI CUT 1 kHz | −26.5 dB ispod 150 Hz / −45.2 dB iznad 8 kHz (samo wet) |
+| Feedback 95 % | stabilno, pik 1.10 |
+| Vruć ulaz +12 dB | najveći pik 4.54 (X‑Mod), linearno sa ulazom, bez eksplozije |
+| Promjena preseta tokom sviranja (25×) | bez NaN‑a, pik 1.14 |
+| Učitavanje preseta | svaki parametar se javlja hostu tačno **jednom** |
+| Memcheck | 0 grešaka u RADIATOR kodu, 0 curenja; ostaju samo poznati nalazi unutar JUCE‑ove biblioteke za tekst (SheenBidi) |
+
+### Ispravljeno u odnosu na v1
+| # | Problem | Ispravka |
+|---|---|---|
+| P1 | Čitanje iza kraja feedback buffera → povremeni pik do +29 dB | indeks se vraća u opseg (`RadiatorDSP.h`) |
+| P2 | Tekst iznad knobova pri radu mišem | uzrok: tooltipovi + `TooltipWindow`; uklonjeni, bez pop‑up vrijednosti (Faza 4) |
+| P3 | Alokacije u audio thread‑u kod MIDI‑ja | unaprijed rezervisan `MidiBuffer` član |
+| P4 | Klik pri SHIFT 2X | crossfade starog i novog odnosa, 20 ms |
+| P5/P7 | Klik pri WAVE / RANGE / MIDI noti | konačna frekvencija carriera klizi 2 ms u log domenu, gainovi X‑Mod glasova 5 ms |
+| P6 | Klik pri promjeni oversamplinga | fade‑out → promjena → fade‑in (6 ms) |
+| P8 | Preset je postavljao parametre dva puta | svaki parametar jednom, uz begin/end gesture |
+| — | `isNoteOff()` je čitao nepostojeći bajt kod 2‑bajtnih poruka | provjera samo statusnog bajta |
+| — | macOS universal binary se ne bi napravio | arhitekture postavljene prije `project()` |
+| — | Prikaz „448.112 Hz” | `String (x, 0)` u JUCE‑u znači „sve decimale”; sada cijeli broj |
+
+## 3. Nove funkcije (Faza 3), sve provjerene
+
+| Funkcija | Test | Rezultat |
+|---|---|---|
+| MONO / STEREO | K | identičan L/R u MONO; nezavisni kanali u STEREO; crossfade 30 ms |
+| MIDI LEARN dugme + desni klik | M | CC i nota uz kanal; drugi kanal se ignoriše; nota prebacuje prekidač; TUNE momentary; čuvanje u stanju |
+| MIDI out | M | CC feedback (`Controller 21: 32 ch 2`), Thru on/off, Program Change out |
+| Program Change in | M | PC 4 → preset „Shift Up” |
+| Tempo sync | N | lociranje/petlja 9/9; promjena tempa 120→90 tokom sviranja 0 grešaka; zaustavljen transport nastavlja na tempu hosta (6 koraka za 2.1 s pri 90 BPM, tačno) |
+| LO CUT / HI CUT | L | vidi gore |
+| Preseti | O + ručno | 24 fabrička (zaštićena), USER banka: Save / Save As / Rename / Delete / folder, „EDITED” oznaka |
+| Zoom 50–150 % | snimci | jedan panel skaliran kao cjelina: proporcije, tekst (vektorski) i pogoci miša ostaju tačni; pamti se u projektu i globalno |
+
+## 4. Tabela parametar ↔ GUI ↔ DSP (Faza 2 i Faza 6)
+
+„Stiže do DSP‑a”: pomjeranje parametra mijenja izlaz. „Klik”: odnos najvećeg skoka signala pri **trenutnoj** promjeni prema mirnom stanju (≈1 čisto, >3 rizik klika). Svaki parametar se može automatizovati, MIDI‑naučiti i vraća se iz stanja projekta.
+
+| Kontrola | ID | DSP odredište | Opseg | Default | Stiže do DSP‑a | Klik | U presetu | Rezultat | Napomena |
+|---|---|---|---|---|---|---|---|---|---|
+| ON footswitch | `bypass` | crossfade obrađenog i originalnog signala (host bypass) | 0..1 | Off | DA | 1.0 | ne | OK | crossfade 15 ms |
+| FREQ knob | `freq` | frekvencija carriera | 0.65..4000 | 440 Hz | DA | 1.0 | da | OK |  |
+| LOW / HIGH / QUANT | `range` | množilac carriera ×0.01 / ×1 / polutonovi | 0..2 | HIGH | DA | 1.2 | da | OK |  |
+| RING / SHIFT knob | `blend` | odnos gornje i donje bočne trake | -100..100 | RING | DA | 1.0 | da | OK |  |
+| SHIFT 2X izbornik | `shift2x` | dupli odnos faze jedne bočne trake (crossfade) | 0..2 | OFF | DA | 1.3 | da | OK |  |
+| TRACK knob | `track` | eksponent pitch‑trackinga | -100..100 | 0 % | DA | 1.2 | da | OK |  |
+| MIX knob | `mix` | equal‑power dry/wet | 0..100 | 100 % | DA | 1.0 | da | OK |  |
+| FEEDBACK knob | `feedback` | povratna sprega shiftera | 0..95 | 0 % | DA | 15.5 | da | OK | „klik” je zapravo novi, svjetliji zvuk: isti nivo odmah i 0.5 s kasnije (provjereno) |
+| FB TIME knob | `fbTime` | dužina feedback delay‑a | 0..250 | 1 smp | DA | 1.0 | da | OK |  |
+| SPREAD knob | `stereo` | fazni pomak carriera desnog kanala | 0..180 | 0° | DA | 1.0 | da | OK |  |
+| RATE knob (FREE) | `rate` | brzina modulatora | 0.1..55 | 1.00 Hz | DA | 1.0 | da | OK |  |
+| FREE / SYNC prekidač | `sync` | modulator prati tempo i takt hosta | 0..1 | Off | DA (vidi napomenu) | 1.0 | da | OK | u testu bez transporta 120 BPM 1/4 = 2 Hz = isto kao RATE; sync sa transportom provjeren posebno (test N) |
+| RATE knob (SYNC) | `syncDiv` | muzička podjela takta | 0..15 | 1/4 | DA | 1.0 | da | OK |  |
+| AMOUNT knob | `amount` | dubina modulacije carriera | 0..100 | 0 % | DA | 1.0 | da | OK |  |
+| MODULATION WAVE (8) | `wave` | talasni oblik modulatora | 0..7 | TRIANGLE | DA | 1.3 | da | OK |  |
+| ENV TRIG (displej) | `envTrig` | envelope okida modulator | 0..1 | Off | DA | 1.0 | da | OK |  |
+| ENV SENS knob | `envSens` | osjetljivost envelope followera | 0..100 | 50 % | DA | 1.0 | da | OK |  |
+| STEPS knob (displej) | `numSteps` | dužina step sekvence | 1..8 | 8 | DA | 1.0 | da | OK |  |
+| korak 1 (displej MOD STEPS) | `step1` | vrijednost koraka 1 | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| korak 2 (displej MOD STEPS) | `step2` | vrijednost koraka 2 | -100..100 | +50 % | DA | 1.0 | da | OK |  |
+| korak 3 (displej MOD STEPS) | `step3` | vrijednost koraka 3 | -100..100 | +25 % | DA | 1.0 | da | OK |  |
+| korak 4 (displej MOD STEPS) | `step4` | vrijednost koraka 4 | -100..100 | +100 % | DA | 1.0 | da | OK |  |
+| korak 5 (displej MOD STEPS) | `step5` | vrijednost koraka 5 | -100..100 | -25 % | DA | 1.0 | da | OK |  |
+| korak 6 (displej MOD STEPS) | `step6` | vrijednost koraka 6 | -100..100 | +50 % | DA | 1.0 | da | OK |  |
+| korak 7 (displej MOD STEPS) | `step7` | vrijednost koraka 7 | -100..100 | -50 % | DA | 1.0 | da | OK |  |
+| korak 8 (displej MOD STEPS) | `step8` | vrijednost koraka 8 | -100..100 | +75 % | DA | 1.0 | da | OK |  |
+| INPUT knob (displej) | `inGain` | ulazni gain wet puta | -24..24 | 0.0 dB | DA | 1.0 | da | OK |  |
+| OUTPUT knob (displej) | `outGain` | izlazni gain | -24..24 | 0.0 dB | DA | 1.0 | da | OK |  |
+| OVERSAMPLING izbornik | `oversample` | 1x/2x/4x + latencija (fade pri promjeni) | 0..2 | 2x | DA | 1.2 | ne | OK | promjena preko fade‑out/fade‑in (6 ms) |
+| MIDI CARRIER (displej) | `midiCarrier` | MIDI nota određuje carrier | 0..1 | Off | DA | — | da | OK |  |
+| GLIDE knob (displej) | `glide` | portamento MIDI carriera | 0..2000 | 40 ms | DA | 1.0 | da | OK |  |
+| MIDI THRU (displej, MIDI SETUP) | `midiThru` | prosljeđivanje MIDI ulaza | 0..1 | On | DA (vidi napomenu) | — | ne | OK | test B ne šalje MIDI; provjereno u testu M (0 / 1 događaj) |
+| PITCH > MIDI OUT (displej) | `pitchToMidi` | detektovana nota na MIDI out | 0..1 | Off | DA (MIDI out) | — | ne | OK | šalje note na MIDI out (test B: 5 nota) |
+| TUNE footswitch (momentary) | `tune` | push‑to‑tune postavlja FREQ | 0..1 | Off | DA (test M) | — | ne | OK | provjereno u testu M (nota drži / pušta TUNE) i preko timera (FREQ prati notu) |
+| EXP PEDAL knob (displej) | `expr` | makro za 7 parametara | 0..100 | 0 % | DA | 1.0 | ne | OK |  |
+| > FREQ knob (displej EXPRESSION) | `exFreq` | dubina expression‑a na FREQ | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > RING/SHIFT knob (displej EXPRESSION) | `exBlend` | dubina expression‑a na RING/SHIFT | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > TRACK knob (displej EXPRESSION) | `exTrack` | dubina expression‑a na TRACK | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > MIX knob (displej EXPRESSION) | `exMix` | dubina expression‑a na MIX | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > RATE knob (displej EXPRESSION) | `exRate` | dubina expression‑a na RATE | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > AMOUNT knob (displej EXPRESSION) | `exAmount` | dubina expression‑a na AMOUNT | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| > FEEDBACK knob (displej EXPRESSION) | `exFeedback` | dubina expression‑a na FEEDBACK | -100..100 | 0 % | DA | 1.0 | da | OK |  |
+| MONO / STEREO prekidač | `stereoMode` | sabiranje L+R (crossfade) ili nezavisni kanali | 0..1 | STEREO | DA (vidi napomenu) | 1.0 | ne | OK | test B koristi isti signal u L i R; provjereno u testu K |
+| LO CUT knob | `loCut` | 12 dB/okt high‑pass na wet signalu | 20..1000 | OFF | DA | 1.0 | da | OK |  |
+| HI CUT knob | `hiCut` | 12 dB/okt low‑pass na wet signalu | 1000..20000 | OFF | DA | 1.0 | da | OK |  |
+
+## 5. Sample rate × buffer (preset „Radiator Heat”, 2x OS, 2 s audio)
+
+| SR | Buffer | Pik | NaN | CPU (1 jezgro) |
+|---|---|---|---|---|
+| 44100 | 16 | 1.02 | 0 | 1.4% |
+| 44100 | 64 | 1.02 | 0 | 1.3% |
+| 44100 | 256 | 1.02 | 0 | 1.4% |
+| 44100 | 1024 | 1.02 | 0 | 1.6% |
+| 44100 | 4096 | 1.02 | 0 | 1.7% |
+| 48000 | 16 | 1.04 | 0 | 1.9% |
+| 48000 | 64 | 1.04 | 0 | 1.8% |
+| 48000 | 256 | 1.04 | 0 | 1.8% |
+| 48000 | 1024 | 1.04 | 0 | 1.8% |
+| 48000 | 4096 | 1.04 | 0 | 1.8% |
+| 88200 | 16 | 1.06 | 0 | 3.5% |
+| 88200 | 64 | 1.06 | 0 | 3.5% |
+| 88200 | 256 | 1.06 | 0 | 3.1% |
+| 88200 | 1024 | 1.06 | 0 | 2.5% |
+| 88200 | 4096 | 1.06 | 0 | 2.5% |
+| 96000 | 16 | 1.08 | 0 | 3.3% |
+| 96000 | 64 | 1.08 | 0 | 3.7% |
+| 96000 | 256 | 1.08 | 0 | 3.5% |
+| 96000 | 1024 | 1.08 | 0 | 3.5% |
+| 96000 | 4096 | 1.08 | 0 | 3.5% |
+| 176400 | 16 | 1.06 | 0 | 7.2% |
+| 176400 | 64 | 1.06 | 0 | 6.7% |
+| 176400 | 256 | 1.06 | 0 | 5.4% |
+| 176400 | 1024 | 1.06 | 0 | 7.1% |
+| 176400 | 4096 | 1.06 | 0 | 6.9% |
+| 192000 | 16 | 1.06 | 0 | 8.2% |
+| 192000 | 64 | 1.06 | 0 | 7.1% |
+| 192000 | 256 | 1.06 | 0 | 8.9% |
+| 192000 | 1024 | 1.06 | 0 | 9.5% |
+| 192000 | 4096 | 1.06 | 0 | 7.3% |
+
+## 6. GUI (Faze 2, 4, 5, 6)
+- 1100 × 760 px, petrol aluminijum `#24545D`, naslov **RADIATOR...** u bijeloj boji (Montserrat ExtraBold), podnaslov „Ring modulator” crni (Montserrat Regular), crni knobovi sa metalnim prstenom, metalni bat‑switchevi (FREE/SYNC, MONO/STEREO), preset displej u kućištu, tanke cashmere/taupe/crne linije između sekcija, crni logo i fiftyONE³ dolje u sredini.
+- Svaka vidljiva kontrola je vezana za pravi parametar ili funkciju (preset, MIDI, zoom, RANDOM, TAP, stranice displeja). Nema dekorativnih kontrola.
+- Vrijednost ispod knoba je uvijek na istom mjestu. Nema pop‑up oznaka, tooltipova ni lebdećih vrijednosti.
+- Zoom: 50, 60, 70, 80, 90, 100, 110, 120, 130, 140 i 150 %. Prozor ima tačno te veličine (ne može se slobodno razvlačiti).
+
+## 7. Otvorena pitanja
+1. Windows i macOS nisu kompajlirani, a AU nije provjeren u Logic Pro (nema okruženja). Prvi build na tim sistemima treba da potvrdi i skeniranje u DAW‑u.
+2. Plugin nije testiran u pravom DAW‑u. Transport, automatizacija i MIDI su provjereni preko JUCE API‑ja i simuliranog play‑heada.
+3. U RING položaju vršni nivo je oko +3 dB iznad ulaza (RMS je isti). To je dio karaktera pa je ostavljeno, bez limitera.
+4. Specifikacija traži 20 fabričkih preseta. Po tvojoj odluci ih je 24.

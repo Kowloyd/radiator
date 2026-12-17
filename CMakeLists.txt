@@ -1,12 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
-project(RADIATOR VERSION 1.0.0 LANGUAGES C CXX)
+
+# macOS: universal binary (Apple Silicon + Intel). These must be set BEFORE
+# project(), otherwise CMake ignores them. (No effect on Windows / Linux.)
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "Minimum macOS version")
+
+project(RADIATOR VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "")
-if(APPLE)
-    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
-endif()
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
@@ -50,14 +52,24 @@ juce_add_plugin(RADIATOR
 
 juce_generate_juce_header(RADIATOR)
 
-juce_add_binary_data(RadiatorData SOURCES Resources/logo.png)
+juce_add_binary_data(RadiatorData SOURCES
+    Resources/logo.png
+    Resources/Montserrat-ExtraBold.ttf
+    Resources/Montserrat-Regular.ttf
+    Resources/Montserrat-SemiBold.ttf
+    Resources/Inter-Medium.otf
+    Resources/Inter-SemiBold.otf)
 
 target_sources(RADIATOR PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
-    Source/PresetManager.cpp)
+    Source/PedalLookAndFeel.cpp
+    Source/Presets.cpp)
 
 target_include_directories(RADIATOR PRIVATE Source)
+if(MSVC)
+    target_compile_options(RADIATOR PRIVATE /utf-8)
+endif()
 
 target_compile_definitions(RADIATOR PUBLIC
     JUCE_WEB_BROWSER=0
