@@ -151,8 +151,30 @@ Kompatibilnost sa DAW‑ovima (skeniranje, automatizacija u konkretnom hostu, Lo
 - Vrijednost ispod knoba je uvijek na istom mjestu. Nema pop‑up oznaka, tooltipova ni lebdećih vrijednosti.
 - Zoom: 50, 60, 70, 80, 90, 100, 110, 120, 130, 140 i 150 %. Prozor ima tačno te veličine (ne može se slobodno razvlačiti).
 
+## 6b. Test rada mišem (Faza 4 i Faza 6)
+
+Simulirani su stvarni mouse događaji (pritisak, vučenje, puštanje, dupli klik) nad pravim editorom, na **svih 11 zoom nivoa (50–150 %)**: **23 760 provjera, 0 neuspjelih.**
+
+| Šta je provjereno (na svakom zoom nivou) | Rezultat |
+|---|---|
+| Pogodak: klik u tački na ekranu gdje kontrola stoji pogađa baš tu kontrolu (24 knoba, knob za podjelu takta, 11 segmenata, 7 prekidača i pill dugmadi, TUNE, 24 tačke u step sekvenceru, 3 taba displeja, preset strelice, RANDOM, MIDI LEARN) | sve tačno; kontrola: tačka FREQ‑a ne pogađa susjedni knob, a koordinata raste tačno sa zoomom (FREQ: 41 / 82 / 123 px pri 50 / 100 / 150 %) |
+| Vučenje svakog knoba gore i dolje | parametar se pomjera u pravom smjeru, **nijedan drugi parametar se ne mijenja** |
+| Prikazana vrijednost ispod knoba | identična stvarnoj vrijednosti parametra poslije svakog pokreta |
+| Dupli klik | knob se vraća na podrazumijevanu vrijednost |
+| Svaki segment (WAVE 8, RANGE 3) | bira tačno tu vrijednost, bez sporednih promjena |
+| FREE/SYNC, MONO/STEREO, ON, ENV TRIG, MIDI CARRIER, PITCH > MIDI, MIDI THRU | svaki klik mijenja samo svoj parametar |
+| TUNE footswitch | uključen samo dok se drži |
+| Step sekvencer | klik gore / sredina / dolje daje +100 / 0 / −100 za svaki korak; vučenje crta |
+| SYNC uključen | na mjestu RATE knoba se pojavljuje knob za podjelu takta i radi |
+| Preset strelice, BANK, RANDOM, TAP | < > idu kroz banku i kruže; BANK sa praznom USER bankom objašnjava; RANDOM mijenja ≥ 8 funkcija pedale, a ne dira I/O, MIDI ni expression; TAP svakih ~270 ms daje ~3.7 Hz i isključuje SYNC |
+| MIDI LEARN mišem | dugme uključuje learn mod, klik na FEEDBACK ga čeka (a ne mijenja mu vrijednost), CC 74 ga zatim pomjera |
+| Preklapanje | nijedna kontrola se ne preklapa sa drugom i sve su unutar pedale (na sve 3 stranice displeja) |
+| Stres: 300 nasumičnih vučenja uz promjenu preseta svakih 25 | 0 sporednih promjena, 0 pogrešnih prikaza |
+
+Nije simulirano: izbor stavke u padajućim menijima (SHIFT 2X, OVERSAMPLING, preset meni, MIDI SETUP, SIZE) i dijalozi Save / Rename / Delete. Za njih bi trebao pravi prozor na ekranu. Kod koji obrađuje izbor je provjeren pregledom, a sama funkcija (preseti, zoom, MIDI opcije) automatskim testovima.
+
 ## 7. Otvorena pitanja
 1. Windows i macOS nisu kompajlirani, a AU nije provjeren u Logic Pro (nema okruženja). Prvi build na tim sistemima treba da potvrdi i skeniranje u DAW‑u.
-2. Plugin nije testiran u pravom DAW‑u. Transport, automatizacija i MIDI su provjereni preko JUCE API‑ja i simuliranog play‑heada.
+2. Plugin nije testiran u pravom DAW‑u. Transport, automatizacija i MIDI su provjereni preko JUCE API‑ja i simuliranog play‑heada, a rad mišem simulacijom (6b).
 3. U RING položaju vršni nivo je oko +3 dB iznad ulaza (RMS je isti). To je dio karaktera pa je ostavljeno, bez limitera.
 4. Specifikacija traži 20 fabričkih preseta. Po tvojoj odluci ih je 24.
