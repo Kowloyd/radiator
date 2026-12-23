@@ -4,14 +4,26 @@ Sva mjerenja su urađena automatskim testovima nad stvarnim procesorom i editoro
 
 ## 1. Status buildova
 
+Build i validacija se rade automatski na GitHub Actions (`.github/workflows/build.yml`) pri svakom pushu, iz istog koda.
+
 | Platforma / format | Kompajlirano | Testirano | Napomena |
 |---|---|---|---|
-| Linux VST3 (x86_64) | **DA** | **DA**, automatski testovi nad procesorom i editorom | nije učitan u DAW‑u na ovoj mašini |
-| Linux Standalone | **DA** | ne (nema audio uređaja ni ekrana) | |
-| Windows VST3 x64 / Standalone | ne | ne | nema Windows build okruženja; kod i CMake su spremni (MSVC `/utf-8`, statički runtime) |
-| macOS AU / VST3 / Standalone, universal (arm64 + x86_64) | ne | ne | nema macOS okruženja; `CMAKE_OSX_ARCHITECTURES` je sada ispravno postavljen prije `project()`. **AU u Logic Pro nije provjeren**: pokreni `auval -v aumf Rdt1 Rdtr` |
+| **Windows VST3 x64** | **DA** (MSVC 2022, 0 upozorenja u RADIATOR kodu) | **DA**: pluginval, strictness 10, **SUCCESS** | uključuje Steinberg VST3 validator |
+| **Windows Standalone x64** | **DA** | ne (CI nema zvučnu karticu) | |
+| **Linux VST3 x86_64** | **DA** (GCC, Ubuntu 22.04) | **DA**: pluginval, strictness 10, **SUCCESS** (pod Xvfb, sa editorom) + svi automatski testovi ovog izvještaja | |
+| **Linux Standalone** | **DA** | ne (CI nema zvučnu karticu) | |
+| macOS AU / VST3 / Standalone | ne | ne | nije traženo; kod i CMake (universal arm64 + x86_64) su spremni, a AU u Logic Pro nije provjeren |
 
-Kompatibilnost sa DAW‑ovima (skeniranje, automatizacija u konkretnom hostu, Logic) **nije provjerena u pravom DAW‑u**. Provjereno je ono što se može bez hosta: API procesora, stanje, MIDI, transport preko simuliranog play‑heada, promjene sample rate‑a i buffera.
+pluginval (Tracktion) je pravi plug‑in host. Na oba sistema je prošao svih 25 grupa testova:
+- skeniranje i otvaranje (hladno i toplo), VST3 validator, informacije o pluginu;
+- obrada zvuka na 44.1, 48 i 96 kHz sa bufferima 64–1024, uključujući obradu bez release‑a;
+- parametri: automatizacija, automatizacija iz editora, fuzz test, sigurnost iz više threadova;
+- stanje: čuvanje, vraćanje, vraćanje iz pozadinskog threada;
+- programi (preseti);
+- busovi: svi rasporedi, isključivanje sporednih, vraćanje podrazumijevanog;
+- editor, pa i otvaranje editora tokom obrade.
+
+Ostaje da se provjeri u konkretnom DAW‑u (Reaper, Ableton, Cubase...) na tvom računaru.
 
 ## 2. DSP i kvalitet zvuka
 
@@ -174,7 +186,7 @@ Simulirani su stvarni mouse događaji (pritisak, vučenje, puštanje, dupli klik
 Nije simulirano: izbor stavke u padajućim menijima (SHIFT 2X, OVERSAMPLING, preset meni, MIDI SETUP, SIZE) i dijalozi Save / Rename / Delete. Za njih bi trebao pravi prozor na ekranu. Kod koji obrađuje izbor je provjeren pregledom, a sama funkcija (preseti, zoom, MIDI opcije) automatskim testovima.
 
 ## 7. Otvorena pitanja
-1. Windows i macOS nisu kompajlirani, a AU nije provjeren u Logic Pro (nema okruženja). Prvi build na tim sistemima treba da potvrdi i skeniranje u DAW‑u.
-2. Plugin nije testiran u pravom DAW‑u. Transport, automatizacija i MIDI su provjereni preko JUCE API‑ja i simuliranog play‑heada, a rad mišem simulacijom (6b).
+1. macOS nije kompajliran (nije traženo), a AU nije provjeren u Logic Pro.
+2. Windows i Linux VST3 su prošli pluginval (pravi host, strictness 10), ali nisu isprobani u konkretnom DAW‑u kao što su Reaper, Ableton ili Cubase. Transport i MIDI kontroler u DAW‑u treba isprobati ručno.
 3. U RING položaju vršni nivo je oko +3 dB iznad ulaza (RMS je isti). To je dio karaktera pa je ostavljeno, bez limitera.
 4. Specifikacija traži 20 fabričkih preseta. Po tvojoj odluci ih je 24.

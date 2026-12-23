@@ -42,6 +42,9 @@ cmake --build build --config Release
 ```
 Kopiraj `build\RADIATOR_artefacts\Release\VST3\RADIATOR.vst3` u `C:\Program Files\Common Files\VST3\`.
 
+### Gotovi buildovi (Windows, Linux)
+Svaki push automatski pravi Windows x64 i Linux VST3 + Standalone i testira VST3 u pluginval‑u. Preuzimaš ih na GitHub‑u: **Actions** → posljednji „Build and validate” → **Artifacts** (RADIATOR‑Windows, RADIATOR‑Linux).
+
 ### Linux (VST3 + Standalone)
 ```bash
 sudo apt install libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev \
